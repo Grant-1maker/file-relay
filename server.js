@@ -29,6 +29,15 @@ const DEFAULT_TTL_MS = (parseFloat(process.env.RELAY_TTL_HOURS) || 24) * 3600e3;
 // Optional shared password for UPLOADING (downloads stay link-only).
 // Set RELAY_PASS=... when exposing the server to the internet.
 const RELAY_PASS = process.env.RELAY_PASS || '';
+// Admin secret for releasing quarantined uploads. Defaults to RELAY_PASS so the
+// operator who set the upload password can also release; if neither is set,
+// quarantine is disabled (uploads are released on completion).
+const RELAY_ADMIN = process.env.RELAY_ADMIN || RELAY_PASS || '';
+// Optional hard cap on a single upload's declared size (bytes). 0 = unlimited.
+const RELAY_MAX_BYTES = parseInt(process.env.RELAY_MAX_BYTES || '0', 10) || 0;
+// Quarantine is on whenever an admin secret exists; otherwise uploads release
+// immediately (no one could ever release them).
+const QUARANTINE_ON = !!RELAY_ADMIN;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -133,6 +142,11 @@ function passOk(req, url) {
   const given = req.headers['x-relay-pass'] || url.searchParams.get('pass') || '';
   return given === RELAY_PASS;
 }
+function adminOk(req, url) {
+  if (!RELAY_ADMIN) return false;
+  const given = req.headers['x-relay-pass'] || req.headers['x-relay-release'] || url.searchParams.get('pass') || url.searchParams.get('release') || '';
+  return given === RELAY_ADMIN;
+}
 
 /* ---------------- API handlers ---------------- */
 
@@ -141,6 +155,9 @@ async function apiInit(req, res) {
   const name = String(body.name || 'file').slice(0, 200);
   const size = Math.max(0, Math.floor(Number(body.size) || 0));
   if (size <= 0) return sendJson(res, 400, { error: 'size must be > 0' });
+  if (RELAY_MAX_BYTES > 0 && size > RELAY_MAX_BYTES) {
+    return sendJson(res, 413, { error: 'file exceeds RELAY_MAX_BYTES', max: RELAY_MAX_BYTES });
+  }
 
   const requested = String(body.listId || '');
   const listId = /^[a-f0-9]{8,32}$/.test(requested) ? requested : newId();
@@ -155,6 +172,7 @@ async function apiInit(req, res) {
     id, token, name, size, listId,
     createdAt: Date.now(), expiresAt: Date.now() + ttl,
     ranges: [], downloads: 0, done: false,
+    quarantined: QUARANTINE_ON,
   };
   await writeMeta(id, meta);
 
@@ -162,7 +180,7 @@ async function apiInit(req, res) {
   if (!list.files.includes(id)) list.files.push(id);
   await writeList(listId, list);
 
-  sendJson(res, 200, { id, token, listId, size });
+  sendJson(res, 200, { id, token, listId, size, quarantined: QUARANTINE_ON });
 }
 
 async function apiChunk(req, res, id) {
@@ -183,7 +201,7 @@ async function apiChunk(req, res, id) {
     await closeHandle(id);
   }
   await writeMeta(id, meta);
-  sendJson(res, 200, { received, size: meta.size, done: meta.done });
+  sendJson(res, 200, { received, size: meta.size, done: meta.done, quarantined: !!meta.quarantined });
 }
 
 async function apiStream(req, res, id) {
@@ -213,7 +231,29 @@ async function apiStream(req, res, id) {
   const received = receivedBytes(meta.ranges);
   if (received >= meta.size) { meta.done = true; await closeHandle(id); }
   await writeMeta(id, meta);
-  sendJson(res, 200, { received, size: meta.size, done: meta.done });
+  sendJson(res, 200, { received, size: meta.size, done: meta.done, quarantined: !!meta.quarantined });
+}
+
+async function apiRelease(req, res, id) {
+  if (!adminOk(req, new URL(req.url, 'http://x'))) return sendJson(res, 403, { error: 'admin password required' });
+  const meta = await readMeta(id);
+  if (!meta) return sendJson(res, 404, { error: 'unknown upload id' });
+  meta.quarantined = false;
+  meta.releasedAt = Date.now();
+  await writeMeta(id, meta);
+  sendJson(res, 200, { ok: true, id, quarantined: false });
+}
+
+async function apiQuarantine(res, url) {
+  if (!adminOk({ headers: {} }, url)) return sendJson(res, 403, { error: 'admin password required' });
+  const metas = [];
+  try {
+    for (const f of await fsp.readdir(META_DIR)) {
+      const m = await readMeta(f.replace(/\.json$/, ''));
+      if (m && m.quarantined) metas.push({ id: m.id, name: m.name, size: m.size, listId: m.listId, createdAt: m.createdAt });
+    }
+  } catch {}
+  sendJson(res, 200, { files: metas });
 }
 
 async function apiStatus(res, id) {
@@ -223,6 +263,7 @@ async function apiStatus(res, id) {
     id: meta.id, name: meta.name, size: meta.size,
     received: receivedBytes(meta.ranges), done: meta.done,
     expiresAt: meta.expiresAt, downloads: meta.downloads,
+    quarantined: !!meta.quarantined,
   });
 }
 
@@ -252,6 +293,7 @@ async function apiList(res, listId) {
       id: m.id, name: m.name, size: m.size,
       done: m.done, received: receivedBytes(m.ranges),
       expiresAt: m.expiresAt,
+      quarantined: !!m.quarantined,
     });
   }
   sendJson(res, 200, { id: listId, files, createdAt: list.createdAt });
@@ -260,9 +302,17 @@ async function apiList(res, listId) {
 /* ---------------- downloads ---------------- */
 
 async function download(req, res, id) {
+  const url = new URL(req.url, 'http://x');
   const meta = await readMeta(id);
   if (!meta) { res.writeHead(404); return res.end('not found'); }
   if (Date.now() > meta.expiresAt) { res.writeHead(410); return res.end('this link has expired'); }
+  if (meta.quarantined) {
+    const given = req.headers['x-relay-release'] || url.searchParams.get('release') || '';
+    if (!RELAY_ADMIN || given !== RELAY_ADMIN) {
+      res.writeHead(423, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('this file is quarantined pending operator review');
+    }
+  }
   if (meta.downloads >= 9999) { res.writeHead(429); return res.end('download limit reached'); }
 
   const file = path.join(FILES_DIR, id);
@@ -338,6 +388,7 @@ function tarStream(listId) {
       const m = await readMeta(fid);
       const st = await fsp.stat(path.join(FILES_DIR, fid)).catch(() => null);
       if (!m || !st || st.size < m.size) continue; // skip incomplete/missing
+      if (m.quarantined) continue; // quarantined files are not bundled
       let name = m.name || fid;
       while (seen.has(name)) name = '_' + name;
       seen.add(name);
@@ -418,6 +469,8 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/status/') && req.method === 'GET') return await apiStatus(res, p.split('/')[3]);
     if (p.startsWith('/api/files/') && req.method === 'DELETE') return await apiDelete(req, res, p.split('/')[3]);
     if (p.startsWith('/api/list/') && req.method === 'GET') return await apiList(res, p.split('/')[3]);
+    if (p === '/api/quarantine' && req.method === 'GET') return await apiQuarantine(res, url);
+    if (p.startsWith('/api/release/') && req.method === 'POST') return await apiRelease(req, res, p.split('/')[3]);
 
     if (p.startsWith('/d/') && req.method === 'GET') return await download(req, res, p.split('/')[2]);
     if (p.startsWith('/t/') && req.method === 'GET') {

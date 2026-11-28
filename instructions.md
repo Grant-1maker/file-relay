@@ -70,6 +70,35 @@ RELAY_PASS=yourpassword node server.js
 - With it, the browser prompts once (stored in sessionStorage) and the CLI must send `x-relay-pass: yourpassword` on `/api/init` (and on `/api/chunk`/`/api/stream` if you re-init).
 - A wrong/missing password returns `401 { needPass: true }`; the browser re-prompts automatically.
 
+## 4b. Quarantine (zip-bomb / malware protection)
+
+Every upload lands in **quarantine** first. Quarantined files are stored on disk
+but cannot be downloaded (`/d/<id>` returns `423`) and are excluded from tar
+bundles, until you release them.
+
+- Quarantine is **on** whenever an admin secret exists (`RELAY_ADMIN` or, by
+  default, `RELAY_PASS`). If neither is set, uploads are released on completion
+  (no one could ever release them).
+- Release a file (operator only):
+
+  ```bash
+  curl -X POST http://127.0.0.1:8199/api/release/<id> -H 'x-relay-pass: YOURADMINSECRET'
+  ```
+
+- List quarantined files:
+
+  ```bash
+  curl 'http://127.0.0.1:8199/api/quarantine?pass=YOURADMINSECRET'
+  ```
+
+- In the browser UI, quarantined rows show a **QUARANTINED** stamp and a
+  **Release** button (only visible when you've entered the password). Recipients
+  see "held for operator release" with no download link.
+- Optional size cap: `RELAY_MAX_BYTES=1073741824 node server.js` rejects uploads
+  larger than the given size (0 = unlimited). Note: zip bombs are small
+  compressed files, so the size cap alone won't catch them — quarantine is the
+  real protection.
+
 ## 5. Many files at once (batch + tar bundle)
 
 1. Upload several files from the same browser session — they share one batch id.

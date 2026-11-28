@@ -9,6 +9,8 @@ Zero dependencies — just Node.js (>= 16).
     PORT=3000 node server.js       # custom port
     RELAY_TTL_HOURS=72 node server.js   # default link lifetime
     RELAY_PASS=secret node server.js   # optional: require a password to upload
+    RELAY_ADMIN=secret node server.js  # optional: quarantine admin secret (defaults to RELAY_PASS)
+    RELAY_MAX_BYTES=1073741824 node server.js  # optional: reject uploads larger than this
 
 Then open `http://<this-machine>:8199`. People on your network open
 `http://<your-ip>:8199` to send files to it, or you can share the resulting

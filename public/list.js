@@ -29,13 +29,18 @@ async function main() {
     const pct = f.size ? f.received / f.size : 0;
     const url = location.origin + '/d/' + f.id;
     const no = String(i + 1).padStart(3, '0');
-    const st = f.done
-      ? stamp('Delivered', 'delivered')
-      : stamp(`In transit ${Math.round(pct * 100)}%`, 'transit');
-    const act = f.done
-      ? `<a href="${url}">Release item</a>`
-      : `<span class="dim">link is issued when the item arrives</span>`;
-    return `<div class="item${f.done ? ' done' : ''}">
+    const quar = !!f.quarantined;
+    const st = quar
+      ? stamp('Quarantined', 'quarantined')
+      : (f.done
+          ? stamp('Delivered', 'delivered')
+          : stamp(`In transit ${Math.round(pct * 100)}%`, 'transit'));
+    const act = quar
+      ? `<span class="dim">held for operator release</span>`
+      : (f.done
+          ? `<a href="${url}">Release item</a>`
+          : `<span class="dim">link is issued when the item arrives</span>`);
+    return `<div class="item${f.done && !quar ? ' done' : ''}">
       <span class="no">${no}</span>
       <span class="name">${esc(f.name)}</span>
       <span class="size">${fmt(f.size)}</span>
@@ -45,10 +50,10 @@ async function main() {
     </div>`;
   }).join('');
 
-  const done = j.files.filter((f) => f.done).length;
+  const released = j.files.filter((f) => f.done && !f.quarantined).length;
   box.innerHTML = `
-    ${done > 1 ? `<div class="banner">${stamp('Bundle', 'transit')}
-      <a href="/t/${listId}">Release all ${done} items as one (1) unit &mdash; .tar bundle</a></div>` : ''}
+    ${released > 1 ? `<div class="banner">${stamp('Bundle', 'transit')}
+      <a href="/t/${listId}">Release all ${released} items as one (1) unit &mdash; .tar bundle</a></div>` : ''}
     <div class="items-wrap">${rows}</div>`;
 }
 main();

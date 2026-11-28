@@ -58,6 +58,7 @@ const STAMPS = {
   hold: ['Hold', 'hold'],
   delivered: ['Delivered', 'delivered'],
   failed: ['Refused', 'failed'],
+  quarantined: ['Quarantined', 'quarantined'],
 };
 
 function makeItem(q, resumed) {
@@ -101,6 +102,10 @@ function btnsFor(q, st) {
   if (st === 'uploading') return `<button class="small" data-act="pause" data-k="${k}">Hold</button>`;
   if (st === 'paused') return `<button class="small" data-act="resume" data-k="${k}">Resume</button>`;
   if (st === 'done') return `<button class="small" data-act="cancel" data-k="${k}">Void</button>`;
+  if (st === 'quarantined') {
+    const hasPass = !!sessionStorage.getItem('relay:pass');
+    return hasPass ? `<button class="small" data-act="release" data-k="${k}">Release</button>` : '';
+  }
   return '';
 }
 
@@ -141,7 +146,7 @@ async function initUpload(q) {
   if (r.status === 401) { passPrompt(); return initUpload(q); }
   if (!r.ok) throw new Error('init failed: ' + r.status);
   const j = await r.json();
-  q.id = j.id; q.token = j.token;
+  q.id = j.id; q.token = j.token; q.quarantined = !!j.quarantined;
   remember({ id: j.id, token: j.token, listId: j.listId, name: q.file.name, size: q.file.size });
   updateSession();
   return j;
@@ -202,6 +207,7 @@ async function uploadItem(q) {
     q.retried = 0;
     q.received = Math.min(j.received, q.file.size);
     q.loaded = q.received;
+    if (j.quarantined !== undefined) q.quarantined = !!j.quarantined;
     paint(q);
   }
 
@@ -210,10 +216,13 @@ async function uploadItem(q) {
   q.done = true;
   delete uploads[q.id];
   saveJSON(LS_UPLOADS, uploads);
+  const stamp = q.quarantined ? 'quarantined' : 'delivered';
+  const meter = q.quarantined ? 'quarantined — awaiting release' : 'delivered · ' + fmt(q.received);
+  const btns = q.quarantined ? btnsFor(q, 'quarantined') : btnsFor(q, 'done');
   setItem(q, {
-    done: true, stamp: 'delivered', pct: 1,
-    meter: 'delivered · ' + fmt(q.received),
-    links: linksFor(q.id), btns: btnsFor(q, 'done'),
+    done: true, stamp, pct: 1,
+    meter, links: q.quarantined ? '' : linksFor(q.id),
+    btns,
   });
   updateSession();
 }
@@ -316,6 +325,20 @@ document.addEventListener('click', (e) => {
         saveJSON(LS_UPLOADS, uploads);
       }
       updateSession();
+    }
+    if (b.dataset.act === 'release') {
+      fetch('/api/release/' + q.id, { method: 'POST', headers: { 'x-relay-pass': sessionStorage.getItem('relay:pass') || '' } })
+        .then((r) => r.json())
+        .then((j) => {
+          if (!j.ok) return;
+          q.quarantined = false;
+          setItem(q, {
+            stamp: 'delivered', meter: 'delivered · ' + fmt(q.received),
+            links: linksFor(q.id), btns: btnsFor(q, 'done'),
+          });
+          updateSession();
+        })
+        .catch(() => {});
     }
   }
   if (b.dataset.copy) {

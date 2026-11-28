@@ -34,6 +34,8 @@
   --green: #1f6b38;
   --tint: rgba(179, 38, 30, 0.09);
   --green-tint: rgba(31, 107, 56, 0.07);
+  --amber: #8a5a00;       /* quarantine / held for inspection */
+  --amber-tint: rgba(138, 90, 0, 0.09);
 }
 :root[data-theme='dark'] {
   --paper: #191b1e;
@@ -45,6 +47,8 @@
   --green: #57b579;
   --tint: rgba(226, 87, 74, 0.14);
   --green-tint: rgba(87, 181, 121, 0.09);
+  --amber: #d4a03a;
+  --amber-tint: rgba(212, 160, 58, 0.12);
 }
 
 * { box-sizing: border-box; }
@@ -280,6 +284,7 @@ ul.items { list-style: none; margin: 0; padding: 0; }
 .stamp.hold { color: var(--ink); border-style: double; border-width: 3px; }
 .stamp.failed { color: var(--red); background: var(--tint); }
 .stamp.delivered { color: var(--green); animation: stamp 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
+.stamp.quarantined { color: var(--amber); border-style: dashed; border-width: 2px; background: var(--amber-tint); }
 @media (prefers-reduced-motion: reduce) {
   .stamp.delivered { animation: none; }
   .item .ruler i { transition: none; }
