@@ -33,9 +33,12 @@ const RELAY_PASS = process.env.RELAY_PASS || '';
 // password: anyone who can upload must not be able to release. Quarantine is
 // enabled only when this is set.
 const RELAY_ADMIN = process.env.RELAY_ADMIN || '';
-// Optional caps. Per-file default 50 GB; total defaults to unlimited.
+// Caps. Finite defaults so a single client cannot exhaust the disk: 50 GB per
+// file, 100 GB total, 1000 live files, 8 concurrent writes.
 const RELAY_MAX_BYTES = parseInt(process.env.RELAY_MAX_BYTES || String(50 * 1024 ** 3), 10) || 0;
-const RELAY_MAX_TOTAL_BYTES = parseInt(process.env.RELAY_MAX_TOTAL_BYTES || '0', 10) || 0;
+const RELAY_MAX_TOTAL_BYTES = parseInt(process.env.RELAY_MAX_TOTAL_BYTES || String(100 * 1024 ** 3), 10) || 0;
+const RELAY_MAX_FILES = parseInt(process.env.RELAY_MAX_FILES || '1000', 10) || 0;
+const RELAY_MAX_CONCURRENT_WRITES = Math.max(1, parseInt(process.env.RELAY_MAX_CONCURRENT_WRITES || '8', 10) || 8);
 const QUARANTINE_ON = !!RELAY_ADMIN;
 
 const MIME = {
@@ -73,6 +76,55 @@ async function readList(id) {
 }
 async function writeList(id, l) {
   await fsp.writeFile(listPath(id), JSON.stringify(l));
+}
+
+/* ---------------- concurrency guards ---------------- */
+
+// Serialize operations per upload so a chunk cannot land after finalization.
+const fileLocks = new Map();
+function withFileLock(id, fn) {
+  const prev = fileLocks.get(id) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => {});
+  fileLocks.set(id, tail);
+  tail.then(() => { if (fileLocks.get(id) === tail) fileLocks.delete(id); });
+  return run;
+}
+
+// Serialize init so quota checks and list appends cannot race.
+let initQueue = Promise.resolve();
+function withInitLock(fn) {
+  const run = initQueue.then(fn, fn);
+  initQueue = run.catch(() => {});
+  return run;
+}
+
+// Bound simultaneous uploads (and therefore buffered chunk bodies).
+let activeWrites = 0;
+function beginWrite(res) {
+  if (activeWrites >= RELAY_MAX_CONCURRENT_WRITES) {
+    sendJson(res, 429, { error: 'too many concurrent uploads', max: RELAY_MAX_CONCURRENT_WRITES });
+    return false;
+  }
+  activeWrites++;
+  return true;
+}
+function endWrite() { if (activeWrites > 0) activeWrites--; }
+
+// Live (non-expired) usage; expired entries count as reclaimed even before
+// the cleanup pass deletes them.
+async function usage() {
+  let bytes = 0, count = 0;
+  try {
+    for (const f of await fsp.readdir(META_DIR)) {
+      const m = await readMeta(f.replace(/\.json$/, ''));
+      if (!m) continue;
+      if (m.expiresAt && Date.now() > m.expiresAt) continue;
+      bytes += m.size || 0;
+      count++;
+    }
+  } catch {}
+  return { bytes, count };
 }
 
 /* Contiguous-length math from a merged range list of [start, end) pairs */
@@ -159,44 +211,42 @@ async function apiInit(req, res) {
 
   const requested = String(body.listId || '');
   const wantId = /^[a-f0-9]{8,32}$/.test(requested) ? requested : '';
-  let list = wantId ? await readList(wantId) : null;
-  // Reusing a batch requires its private token; otherwise start a fresh one.
-  if (!list || !list.token || String(body.listToken || '') !== String(list.token)) list = null;
-  const listId = list ? wantId : newId();
-  const listToken = list ? list.token : newId();
-  const id = newId();
-  const token = newId();
   const ttl = Math.max(0.05, Math.min(24 * 30, Number(body.ttlHours) || DEFAULT_TTL_MS / 3600e3)) * 3600e3;
 
-  if (RELAY_MAX_TOTAL_BYTES > 0) {
-    let total = 0;
-    try {
-      for (const f of await fsp.readdir(META_DIR)) {
-        const m = await readMeta(f.replace(/\.json$/, ''));
-        if (m) total += m.size || 0;
-      }
-    } catch {}
-    if (total + size > RELAY_MAX_TOTAL_BYTES) {
+  return withInitLock(async () => {
+    let list = wantId ? await readList(wantId) : null;
+    // Reusing a batch requires its private token; otherwise start a fresh one.
+    if (!list || !list.token || String(body.listToken || '') !== String(list.token)) list = null;
+    const listId = list ? wantId : newId();
+    const listToken = list ? list.token : newId();
+    const id = newId();
+    const token = newId();
+
+    const used = await usage();
+    if (RELAY_MAX_FILES > 0 && used.count >= RELAY_MAX_FILES) {
+      return sendJson(res, 507, { error: 'file count limit reached', max: RELAY_MAX_FILES });
+    }
+    if (RELAY_MAX_TOTAL_BYTES > 0 && used.bytes + size > RELAY_MAX_TOTAL_BYTES) {
       return sendJson(res, 507, { error: 'storage quota exceeded', max: RELAY_MAX_TOTAL_BYTES });
     }
-  }
 
-  await fsp.writeFile(path.join(FILES_DIR, id), '');
-  await fsp.truncate(path.join(FILES_DIR, id), size); // sparse file, full length reserved
+    await fsp.writeFile(path.join(FILES_DIR, id), '');
+    await fsp.truncate(path.join(FILES_DIR, id), size); // sparse file, full length reserved
 
-  const meta = {
-    id, token, name, size, listId,
-    createdAt: Date.now(), expiresAt: Date.now() + ttl,
-    ranges: [], downloads: 0, done: false,
-    quarantined: QUARANTINE_ON,
-  };
-  await writeMeta(id, meta);
+    const meta = {
+      id, token, name, size, listId,
+      createdAt: Date.now(), expiresAt: Date.now() + ttl,
+      ranges: [], downloads: 0, done: false,
+      quarantined: QUARANTINE_ON,
+    };
+    await writeMeta(id, meta);
 
-  const l = list || { id: listId, token: listToken, files: [], createdAt: Date.now() };
-  if (!l.files.includes(id)) l.files.push(id);
-  await writeList(listId, l);
+    const l = list || { id: listId, token: listToken, files: [], createdAt: Date.now() };
+    if (!l.files.includes(id)) l.files.push(id);
+    await writeList(listId, l);
 
-  sendJson(res, 200, { id, token, listId, listToken, size, quarantined: QUARANTINE_ON });
+    sendJson(res, 200, { id, token, listId, listToken, size, quarantined: QUARANTINE_ON });
+  });
 }
 
 function canWrite(req, res, meta) {
@@ -212,66 +262,97 @@ function canWrite(req, res, meta) {
 }
 
 async function apiChunk(req, res, id) {
-  const meta = await readMeta(id);
-  if (!meta) return sendJson(res, 404, { error: 'unknown upload id' });
-  if (!canWrite(req, res, meta)) return;
+  // Cheap auth check before buffering the body.
+  const pre = await readMeta(id);
+  if (!pre) return sendJson(res, 404, { error: 'unknown upload id' });
+  if (!canWrite(req, res, pre)) return;
 
   const offset = Number(req.headers['x-offset'] || 0);
-  const buf = await readBody(req, MAX_CHUNK);
-  if (offset + buf.length > meta.size) return sendJson(res, 400, { error: 'write past end of file' });
+  if (!beginWrite(res)) return;
+  try {
+    let buf;
+    try { buf = await readBody(req, MAX_CHUNK); }
+    catch { return sendJson(res, 413, { error: 'chunk too large' }); }
 
-  const h = await getHandle(id);
-  await h.fh.write(buf, 0, buf.length, Number(offset));
+    // Re-read under the per-file lock: an earlier request may have finalized
+    // the file while this body was in flight.
+    return await withFileLock(id, async () => {
+      const meta = await readMeta(id);
+      if (!meta) return sendJson(res, 404, { error: 'unknown upload id' });
+      if (!canWrite(req, res, meta)) return;
+      if (offset + buf.length > meta.size) return sendJson(res, 400, { error: 'write past end of file' });
 
-  meta.ranges = mergeRanges([...meta.ranges, [Number(offset), Number(offset) + buf.length]]);
-  const received = receivedBytes(meta.ranges);
-  if (received >= meta.size) {
-    meta.done = true;
-    await closeHandle(id);
+      const h = await getHandle(id);
+      await h.fh.write(buf, 0, buf.length, Number(offset));
+
+      meta.ranges = mergeRanges([...meta.ranges, [Number(offset), Number(offset) + buf.length]]);
+      const received = receivedBytes(meta.ranges);
+      if (received >= meta.size) {
+        meta.done = true;
+        await closeHandle(id);
+      }
+      await writeMeta(id, meta);
+      sendJson(res, 200, { received, size: meta.size, done: meta.done, quarantined: !!meta.quarantined });
+    });
+  } finally {
+    endWrite();
   }
-  await writeMeta(id, meta);
-  sendJson(res, 200, { received, size: meta.size, done: meta.done, quarantined: !!meta.quarantined });
 }
 
 async function apiStream(req, res, id) {
   // Single-shot streaming upload for curl: PUT /api/stream/:id?offset=0
-  const meta = await readMeta(id);
-  if (!meta) return sendJson(res, 404, { error: 'unknown upload id' });
-  if (!canWrite(req, res, meta)) return;
+  const pre = await readMeta(id);
+  if (!pre) return sendJson(res, 404, { error: 'unknown upload id' });
+  if (!canWrite(req, res, pre)) return;
   const offset = Number(new URL(req.url, 'http://x').searchParams.get('offset') || 0);
-  if (offset > meta.size) return sendJson(res, 400, { error: 'offset past end of file' });
+  if (offset > pre.size) return sendJson(res, 400, { error: 'offset past end of file' });
+  if (!beginWrite(res)) return;
 
-  const file = path.join(FILES_DIR, id);
-  if (!handleCache.has(id) && !(await fsp.stat(file).catch(() => null))) {
-    await fsp.writeFile(file, '');
-    await fsp.truncate(file, meta.size);
+  try {
+    return await withFileLock(id, async () => {
+      const meta = await readMeta(id);
+      if (!meta) return sendJson(res, 404, { error: 'unknown upload id' });
+      if (!canWrite(req, res, meta)) return;
+      if (offset > meta.size) return sendJson(res, 400, { error: 'offset past end of file' });
+
+      const file = path.join(FILES_DIR, id);
+      if (!handleCache.has(id) && !(await fsp.stat(file).catch(() => null))) {
+        await fsp.writeFile(file, '');
+        await fsp.truncate(file, meta.size);
+      }
+      const ws = fs.createWriteStream(file, { flags: 'r+', start: offset });
+      let bytes = 0, failed = false;
+      req.on('data', (c) => {
+        bytes += c.length;
+        if (offset + bytes > meta.size) { failed = true; ws.destroy(); req.destroy(); }
+      });
+      req.on('error', () => { failed = true; ws.destroy(); });
+      ws.on('error', () => { failed = true; req.destroy(); });
+      await new Promise((done) => { req.pipe(ws); ws.on('close', done); });
+      if (failed) return sendJson(res, 500, { error: 'write failed' });
+
+      meta.ranges = mergeRanges([...meta.ranges, [offset, offset + bytes]]);
+      const received = receivedBytes(meta.ranges);
+      if (received >= meta.size) { meta.done = true; await closeHandle(id); }
+      await writeMeta(id, meta);
+      sendJson(res, 200, { received, size: meta.size, done: meta.done, quarantined: !!meta.quarantined });
+    });
+  } finally {
+    endWrite();
   }
-  const ws = fs.createWriteStream(file, { flags: 'r+', start: offset });
-  let bytes = 0, failed = false;
-  req.on('data', (c) => {
-    bytes += c.length;
-    if (offset + bytes > meta.size) { failed = true; ws.destroy(); req.destroy(); }
-  });
-  req.on('error', () => { failed = true; ws.destroy(); });
-  ws.on('error', () => { failed = true; req.destroy(); });
-  await new Promise((done) => { req.pipe(ws); ws.on('close', done); });
-  if (failed) return sendJson(res, 500, { error: 'write failed' });
-
-  meta.ranges = mergeRanges([...meta.ranges, [offset, offset + bytes]]);
-  const received = receivedBytes(meta.ranges);
-  if (received >= meta.size) { meta.done = true; await closeHandle(id); }
-  await writeMeta(id, meta);
-  sendJson(res, 200, { received, size: meta.size, done: meta.done, quarantined: !!meta.quarantined });
 }
 
 async function apiRelease(req, res, id) {
   if (!adminOk(req)) return sendJson(res, 403, { error: 'admin secret required' });
-  const meta = await readMeta(id);
-  if (!meta) return sendJson(res, 404, { error: 'unknown upload id' });
-  meta.quarantined = false;
-  meta.releasedAt = Date.now();
-  await writeMeta(id, meta);
-  sendJson(res, 200, { ok: true, id, quarantined: false });
+  return withFileLock(id, async () => {
+    const meta = await readMeta(id);
+    if (!meta) return sendJson(res, 404, { error: 'unknown upload id' });
+    if (!meta.done) return sendJson(res, 409, { error: 'cannot release an incomplete upload' });
+    meta.quarantined = false;
+    meta.releasedAt = meta.releasedAt || Date.now();
+    await writeMeta(id, meta);
+    sendJson(res, 200, { ok: true, id, quarantined: false });
+  });
 }
 
 async function apiQuarantine(req, res) {
@@ -301,15 +382,17 @@ async function apiDelete(req, res, id) {
   const meta = await readMeta(id);
   if (!meta) return sendJson(res, 404, { ok: true });
   if (req.headers['x-token'] !== meta.token) return sendJson(res, 403, { error: 'bad token' });
-  await closeHandle(id);
-  await fsp.unlink(path.join(FILES_DIR, id)).catch(() => {});
-  await fsp.unlink(metaPath(id)).catch(() => {});
-  const list = await readList(meta.listId);
-  if (list) {
-    list.files = list.files.filter((x) => x !== id);
-    await writeList(meta.listId, list);
-  }
-  sendJson(res, 200, { ok: true });
+  return withFileLock(id, async () => {
+    await closeHandle(id);
+    await fsp.unlink(path.join(FILES_DIR, id)).catch(() => {});
+    await fsp.unlink(metaPath(id)).catch(() => {});
+    const list = await readList(meta.listId);
+    if (list) {
+      list.files = list.files.filter((x) => x !== id);
+      await writeList(meta.listId, list);
+    }
+    sendJson(res, 200, { ok: true });
+  });
 }
 
 async function apiList(res, listId) {
@@ -319,6 +402,7 @@ async function apiList(res, listId) {
   for (const fid of list.files) {
     const m = await readMeta(fid);
     if (!m) continue;
+    if (m.expiresAt && Date.now() > m.expiresAt) continue; // expired is unavailable now
     files.push({
       id: m.id, name: m.name, size: m.size,
       done: m.done, received: receivedBytes(m.ranges),

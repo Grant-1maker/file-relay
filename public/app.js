@@ -25,10 +25,14 @@ let uploads = loadJSON(LS_UPLOADS, {}); // server-side-resumable index
 
 // The batch token authorizes appending to an existing batch. Without it the
 // server issues a fresh batch, so it has to be kept alongside the id.
+// A batch is only reused to resume unfinished uploads; a new transfer starts a
+// fresh batch so an earlier recipient's manifest never changes.
 function loadList() {
   const s = loadJSON(LS_LIST, null);
-  if (s && s.listId && Date.now() - (s.ts || 0) < 30 * 24 * 3600e3) {
-    return { listId: s.listId, listToken: s.listToken || '', ts: s.ts || 0 };
+  const resumable = Object.keys(uploads).length > 0;
+  if (resumable && s && s.listId && s.listToken &&
+      Date.now() - (s.ts || 0) < 30 * 24 * 3600e3) {
+    return { listId: s.listId, listToken: s.listToken, ts: s.ts || 0 };
   }
   return newSession();
 }
@@ -54,6 +58,7 @@ function remember(u) { uploads[u.id] = { token: u.token, listId: u.listId, name:
 /* ---------- state ---------- */
 let batch = loadList();
 let listId = batch.listId;
+let batchDelivered = false;   // a finished batch is never appended to again
 let running = 0;
 const queue = [];      // {file, id, paused, done, started, loaded, received, retried, no}
 const HISTORY = {};    // key -> item (for hold/resume/void buttons)
@@ -235,6 +240,7 @@ async function uploadItem(q) {
   if (q.paused) { setItem(q, { stamp: 'hold', paused: true, meter: 'held — ' + pctText(q), btns: btnsFor(q, 'paused') }); return; }
 
   q.done = true;
+  batchDelivered = true;
   delete uploads[q.id];
   saveJSON(LS_UPLOADS, uploads);
   const stamp = q.quarantined ? 'quarantined' : 'delivered';
@@ -288,6 +294,15 @@ function passPrompt() { sessionStorage.removeItem('relay:pass'); getPass(); }
 
 /* ---------- adding files ---------- */
 function addFiles(files) {
+  // A finished batch belongs to an earlier transfer. Later files go on a new
+  // waybill so the recipient of the old manifest never sees them.
+  if (batchDelivered && !queue.some((q) => !q.done) && Object.keys(uploads).length === 0) {
+    batch = newSession();
+    listId = batch.listId;
+    batchDelivered = false;
+    markBatch();
+    updateSession();
+  }
   els.controls.classList.remove('hidden');
   for (const file of files) {
     const key = file.name + '\0' + file.size;
@@ -322,6 +337,7 @@ $('#resumeAll').onclick = () => { queue.forEach((q) => { if (!q.done) q.paused =
 $('#newSession').onclick = () => {
   batch = newSession();
   listId = batch.listId;
+  batchDelivered = false;
   queue.length = 0;
   running = 0;
   els.items.innerHTML = '';

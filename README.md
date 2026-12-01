@@ -11,7 +11,9 @@ Zero dependencies — just Node.js (>= 16).
     RELAY_PASS=secret node server.js    # optional: require a password to upload
     RELAY_ADMIN=secret node server.js   # optional: operator secret; enables quarantine
     RELAY_MAX_BYTES=1073741824 node server.js        # optional: per-file cap (default 50 GB)
-    RELAY_MAX_TOTAL_BYTES=10737418240 node server.js # optional: total storage quota (default off)
+    RELAY_MAX_TOTAL_BYTES=10737418240 node server.js # optional: total storage quota (default 100 GB)
+    RELAY_MAX_FILES=1000 node server.js              # optional: live file-count cap
+    RELAY_MAX_CONCURRENT_WRITES=8 node server.js     # optional: simultaneous uploads
 
 Then open `http://<this-machine>:8199`. People on your network open
 `http://<your-ip>:8199` to send files to it, or you can share the resulting
@@ -34,7 +36,11 @@ links with them.
 - **Write tokens** — each upload has a private `token`; chunks are only accepted
   from it, and finalized uploads reject further writes.
 - **Batch token** — appending to an existing batch requires its private
-  `listToken`; otherwise a fresh batch is issued.
+  `listToken`; otherwise a fresh batch is issued. The browser starts a new batch
+  for each transfer and only reuses one to resume unfinished uploads.
+- **Quotas** — finite defaults bound disk use: 50 GB/file, 100 GB total,
+  1000 live files, 8 concurrent writes. Quota is reserved at init and reclaimed
+  on delete or expiry.
 
 ## API (for scripts)
 

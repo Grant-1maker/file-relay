@@ -107,11 +107,14 @@ are excluded from tar bundles, until you release them.
   **Release** button. Clicking it prompts once for the operator secret (kept in
   sessionStorage only). Recipients see "held for operator release" with no
   download link.
-- Size limits:
+- Limits (all have finite defaults):
   - `RELAY_MAX_BYTES` — per-file cap, default **50 GB**. Declared sizes above it
     are rejected with `413` before any disk is allocated.
-  - `RELAY_MAX_TOTAL_BYTES` — optional total storage quota (default off).
-    Exceeding it returns `507`.
+  - `RELAY_MAX_TOTAL_BYTES` — total live storage, default **100 GB**. Exceeding
+    it returns `507`. Quota is reserved at init and reclaimed on delete/expiry.
+  - `RELAY_MAX_FILES` — live file count, default **1000**. Returns `507` when full.
+  - `RELAY_MAX_CONCURRENT_WRITES` — simultaneous uploads, default **8**. Extra
+    requests get `429` and the browser retries with backoff.
   - Note: a zip bomb is a small compressed file, so size caps alone won't catch
     it — quarantine is the real protection.
 
@@ -130,9 +133,12 @@ are excluded from tar bundles, until you release them.
 
 1. Upload several files from the same browser session — they share one batch id
    (the browser keeps the private `listToken` needed to append to that batch).
-2. When all are delivered, the page shows a **"Release all N items as one (1) unit"** banner.
-3. The link `/l/<batchId>` is the **inbound manifest** page (recipient view): it lists every file with per-item release links and a tar bundle link.
-4. Recipients download individually (`/d/<id>`) or grab the whole batch as a tar at `/t/<batchId>`. Quarantined, incomplete, and expired items are omitted from the bundle.
+2. Each **transfer starts a fresh batch**. A batch is reused only to resume
+   unfinished uploads, so files sent later (or to a different person) never
+   appear on an earlier recipient's manifest.
+3. When all are delivered, the page shows a **"Release all N items as one (1) unit"** banner.
+4. The link `/l/<batchId>` is the **inbound manifest** page (recipient view): it lists every file with per-item release links and a tar bundle link.
+5. Recipients download individually (`/d/<id>`) or grab the whole batch as a tar at `/t/<batchId>`. Quarantined, incomplete, and expired items are omitted from the bundle.
 
 ## 6. Resume interrupted transfers
 
@@ -154,6 +160,8 @@ are excluded from tar bundles, until you release them.
 | `403` on upload chunk/stream | Missing/wrong `x-token`; use the token returned by `/api/init` |
 | `409` on upload after finishing | File is complete; start a new upload instead of overwriting |
 | `423` when downloading | File is quarantined; release it as the operator (`x-relay-admin`) |
+| `409` on release | Upload is not complete yet; wait for the final chunk |
+| `429` on upload | Concurrent upload limit (`RELAY_MAX_CONCURRENT_WRITES`); retry shortly |
 | `507` on `/api/init` | Total storage quota (`RELAY_MAX_TOTAL_BYTES`) reached; delete old uploads |
 | `404` on `/t/<batch>` | No released, unexpired, complete items left in that batch |
 | Port already in use | `PORT=3000 node server.js` |
