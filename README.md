@@ -5,12 +5,13 @@ Zero dependencies — just Node.js (>= 16).
 
 ## Run
 
-    node server.js                 # default port 8199
-    PORT=3000 node server.js       # custom port
+    node server.js                      # default port 8199
+    PORT=3000 node server.js            # custom port
     RELAY_TTL_HOURS=72 node server.js   # default link lifetime
-    RELAY_PASS=secret node server.js   # optional: require a password to upload
-    RELAY_ADMIN=secret node server.js  # optional: quarantine admin secret (defaults to RELAY_PASS)
-    RELAY_MAX_BYTES=1073741824 node server.js  # optional: reject uploads larger than this
+    RELAY_PASS=secret node server.js    # optional: require a password to upload
+    RELAY_ADMIN=secret node server.js   # optional: operator secret; enables quarantine
+    RELAY_MAX_BYTES=1073741824 node server.js        # optional: per-file cap (default 50 GB)
+    RELAY_MAX_TOTAL_BYTES=10737418240 node server.js # optional: total storage quota (default off)
 
 Then open `http://<this-machine>:8199`. People on your network open
 `http://<your-ip>:8199` to send files to it, or you can share the resulting
@@ -28,31 +29,47 @@ links with them.
 - **Batch link** — one URL (`/l/<batch>`) lists all files in a session; a
   "download all as .tar" option appears when several files are ready.
 - **Expiry** — links die automatically (default 24 h); data is deleted after.
+- **Quarantine** — when `RELAY_ADMIN` is set, every upload is held (`423`) until
+  the operator releases it; tar bundles skip held items.
+- **Write tokens** — each upload has a private `token`; chunks are only accepted
+  from it, and finalized uploads reject further writes.
+- **Batch token** — appending to an existing batch requires its private
+  `listToken`; otherwise a fresh batch is issued.
 
 ## API (for scripts)
 
-    # resumable via chunks
-    ID=$(curl -s -X POST localhost:8199/api/init \
+    # create an upload session (returns id, token, listId, listToken)
+    J=$(curl -s -X POST localhost:8199/api/init \
          -H 'content-type: application/json' \
-         -d '{"name":"big.iso","size":1048576,"listId":"mylist"}' | jq -r .id)
-    curl -s -X PUT localhost:8199/api/chunk/$ID -H 'x-offset: 0' --data-binary @part1
+         -d '{"name":"big.iso","size":1048576,"listId":"aabbccdd","listToken":"..."}')
+    ID=$(echo "$J" | jq -r .id); TOKEN=$(echo "$J" | jq -r .token)
+
+    # resumable via chunks (token required; x-offset is the byte offset)
+    curl -s -X PUT localhost:8199/api/chunk/$ID -H 'x-offset: 0' \
+         -H "x-token: $TOKEN" --data-binary @part1
 
     # or one-shot stream for a whole file
-    curl -s -X POST localhost:8199/api/init -H 'content-type: application/json' \
-         -d '{"name":"big.iso","size":1048576,"listId":"mylist"}'
-    curl -s -X PUT "localhost:8199/api/stream/$ID?offset=0" -T big.iso
+    curl -s -X PUT "localhost:8199/api/stream/$ID?offset=0" \
+         -H "x-token: $TOKEN" -T big.iso
 
-    # status / download
+    # status / download (download requires the upload to be complete + released)
     curl localhost:8199/api/status/$ID
     curl -C - -O localhost:8199/d/$ID
 
+    # operator: release a quarantined file, list held files
+    curl -X POST localhost:8199/api/release/$ID -H 'x-relay-admin: YOURADMINSECRET'
+    curl localhost:8199/api/quarantine -H 'x-relay-admin: YOURADMINSECRET'
+
 ## Notes
 
-- Intended for trusted networks (LAN / VPN). There is no auth; put it behind a
-  reverse proxy with TLS + auth if you expose it publicly.
+- Intended for trusted networks or a tunnel. Uploads can be password-gated with
+  `RELAY_PASS`, and a separate `RELAY_ADMIN` gates quarantine release. Download
+  links are bearer links: anyone holding `/d/<id>` can fetch the file, so share
+  them only with the intended recipient.
 - To let friends transfer files to you over longer distance, put Cloudflare
   Tunnel in front (install `cloudflared`, then `cloudflared tunnel --url
   http://localhost:8199`; share the `trycloudflare.com` URL). Set `RELAY_PASS`
-  so only people who know your password can upload through the tunnel.
+  so only people who know your password can upload through the tunnel, and
+  `RELAY_ADMIN` so uploads are quarantined until you release them.
 
 - Data lives in `data/` next to `server.js`; delete the folder to reset.

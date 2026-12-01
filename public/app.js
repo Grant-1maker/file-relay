@@ -6,7 +6,7 @@ const CHUNK = 8 * 1024 * 1024;      // 8 MB per chunk
 const CONCURRENCY = 3;              // files uploading at once
 
 const LS_UPLOADS = 'relay:uploads'; // id -> {token,listId,name,size}
-const LS_LIST = 'relay:list';       // {listId}
+const LS_LIST = 'relay:list';       // {listId, listToken, ts}
 
 const $ = (s) => document.querySelector(s);
 const els = {
@@ -23,22 +23,37 @@ function saveJSON(key, v) { localStorage.setItem(key, JSON.stringify(v)); }
 
 let uploads = loadJSON(LS_UPLOADS, {}); // server-side-resumable index
 
-function getListId() {
+// The batch token authorizes appending to an existing batch. Without it the
+// server issues a fresh batch, so it has to be kept alongside the id.
+function loadList() {
   const s = loadJSON(LS_LIST, null);
-  if (s && s.listId && Date.now() - (s.ts || 0) < 30 * 24 * 3600e3) return s.listId;
+  if (s && s.listId && Date.now() - (s.ts || 0) < 30 * 24 * 3600e3) {
+    return { listId: s.listId, listToken: s.listToken || '', ts: s.ts || 0 };
+  }
   return newSession();
 }
 function newSession() {
-  const listId = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
-  saveJSON(LS_LIST, { listId, ts: Date.now() });
+  const state = {
+    listId: crypto.randomUUID().replaceAll('-', '').slice(0, 16),
+    listToken: '', ts: Date.now(),
+  };
+  saveJSON(LS_LIST, state);
   uploads = {};
   saveJSON(LS_UPLOADS, uploads);
-  return listId;
+  return state;
+}
+function adoptList(j) {
+  // The server may hand back a different batch (no/expired token).
+  batch = { listId: j.listId, listToken: j.listToken || '', ts: Date.now() };
+  listId = batch.listId;
+  saveJSON(LS_LIST, batch);
+  markBatch();
 }
 function remember(u) { uploads[u.id] = { token: u.token, listId: u.listId, name: u.name, size: u.size }; saveJSON(LS_UPLOADS, uploads); }
 
 /* ---------- state ---------- */
-let listId = getListId();
+let batch = loadList();
+let listId = batch.listId;
 let running = 0;
 const queue = [];      // {file, id, paused, done, started, loaded, received, retried, no}
 const HISTORY = {};    // key -> item (for hold/resume/void buttons)
@@ -102,10 +117,7 @@ function btnsFor(q, st) {
   if (st === 'uploading') return `<button class="small" data-act="pause" data-k="${k}">Hold</button>`;
   if (st === 'paused') return `<button class="small" data-act="resume" data-k="${k}">Resume</button>`;
   if (st === 'done') return `<button class="small" data-act="cancel" data-k="${k}">Void</button>`;
-  if (st === 'quarantined') {
-    const hasPass = !!sessionStorage.getItem('relay:pass');
-    return hasPass ? `<button class="small" data-act="release" data-k="${k}">Release</button>` : '';
-  }
+  if (st === 'quarantined') return `<button class="small" data-act="release" data-k="${k}">Release</button>`;
   return '';
 }
 
@@ -136,16 +148,25 @@ function schedule() {
   }
 }
 
-async function initUpload(q) {
-  const body = JSON.stringify({ name: q.file.name, size: q.file.size, listId });
+// Init is serialized so concurrent files in one batch adopt the same listToken
+// instead of each racing off and creating its own batch.
+let initLock = Promise.resolve();
+function initUpload(q) {
+  const run = initLock.then(() => doInit(q), () => doInit(q));
+  initLock = run.catch(() => {});
+  return run;
+}
+async function doInit(q) {
+  const body = JSON.stringify({ name: q.file.name, size: q.file.size, listId, listToken: batch.listToken });
   const r = await fetch('/api/init', {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...passHeaders() },
     body,
   });
-  if (r.status === 401) { passPrompt(); return initUpload(q); }
+  if (r.status === 401) { passPrompt(); return doInit(q); }
   if (!r.ok) throw new Error('init failed: ' + r.status);
   const j = await r.json();
+  adoptList(j);
   q.id = j.id; q.token = j.token; q.quarantined = !!j.quarantined;
   remember({ id: j.id, token: j.token, listId: j.listId, name: q.file.name, size: q.file.size });
   updateSession();
@@ -183,7 +204,7 @@ async function uploadItem(q) {
     try {
       r = await fetch('/api/chunk/' + q.id, {
         method: 'PUT',
-        headers: { 'x-offset': String(off), ...passHeaders() },
+        headers: { 'x-offset': String(off), 'x-token': q.token, ...passHeaders() },
         body: blob,
       });
     } catch { r = null; }
@@ -299,7 +320,8 @@ $('#pauseAll').onclick = () => queue.forEach((q) => { if (!q.done) q.paused = tr
 $('#resumeAll').onclick = () => { queue.forEach((q) => { if (!q.done) q.paused = false; }); schedule(); };
 
 $('#newSession').onclick = () => {
-  listId = newSession();
+  batch = newSession();
+  listId = batch.listId;
   queue.length = 0;
   running = 0;
   els.items.innerHTML = '';
@@ -327,10 +349,22 @@ document.addEventListener('click', (e) => {
       updateSession();
     }
     if (b.dataset.act === 'release') {
-      fetch('/api/release/' + q.id, { method: 'POST', headers: { 'x-relay-pass': sessionStorage.getItem('relay:pass') || '' } })
-        .then((r) => r.json())
+      let admin = sessionStorage.getItem('relay:admin');
+      if (admin === null) {
+        admin = prompt('Operator secret (RELAY_ADMIN) to release this item:') || '';
+        sessionStorage.setItem('relay:admin', admin);
+      }
+      fetch('/api/release/' + q.id, { method: 'POST', headers: { 'x-relay-admin': admin } })
+        .then((r) => {
+          if (r.status === 403) {
+            sessionStorage.removeItem('relay:admin');
+            setItem(q, { meter: 'release refused — wrong operator secret' });
+            return null;
+          }
+          return r.json();
+        })
         .then((j) => {
-          if (!j.ok) return;
+          if (!j || !j.ok) return;
           q.quarantined = false;
           setItem(q, {
             stamp: 'delivered', meter: 'delivered · ' + fmt(q.received),
